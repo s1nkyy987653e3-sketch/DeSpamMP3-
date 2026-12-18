@@ -148,22 +148,26 @@ def is_junk(s: str) -> bool:
     return any(p.search(t) for p in patterns)
 
 
-def parse_artist_title(text: str):
+def parse_artist_title(text: str, filename: bool = False):
     """
-    Разбирает строку вида "Артист - Трек" на (artist, title).
-    Если дефиса нет — возвращает ("", text).
+    Разбирает строку вида «Артист - Трек».
+    Для имени файла дополнительно понимает распространённые разделители «_-_»
+    и подчёркивания вместо пробелов.
     """
     if not text:
         return "", ""
-    parts = RE_SPLIT.split(text.strip(), maxsplit=1)
+    value = text.strip()
+    if filename:
+        # Сначала нормализуем только явный разделитель между артистом и треком.
+        value = re.sub(r"\s*_+\s*[-–—]\s*_+\s*", " - ", value)
+        value = re.sub(r"\s+", " ", value.replace("_", " "))
+    parts = RE_SPLIT.split(value, maxsplit=1)
     if len(parts) == 2:
         artist = clean_text(parts[0])
         title = clean_text(parts[1])
         if artist and title:
             return artist, title
-        # Если одна часть пустая после чистки — не делим
-        return "", text
-    return "", text
+    return "", clean_text(value)
 
 
 # ---------------------------------------------------------------------------
@@ -236,22 +240,25 @@ def clean_mp3(path: str) -> bool:
     final_title = clean_title
 
     if not final_artist or artist_was_junk:
-        # Пробуем разделить текущее название (уже очищенное)
+        # Сначала пробуем теги Title, затем имя файла. При восстановлении
+        # артиста из имени файла сохраняем существующее корректное название.
         cand_artist, cand_title = parse_artist_title(final_title)
         if cand_artist and cand_title:
-            final_artist, final_title = cand_artist, cand_title
+            final_artist = cand_artist
+            if not final_title or title_was_junk:
+                final_title = cand_title
         else:
-            # Пробуем разделить имя файла
-            f_artist, f_title = parse_artist_title(clean_stem)
+            f_artist, f_title = parse_artist_title(stem, filename=True)
             if f_artist and f_title:
-                final_artist, final_title = f_artist, f_title
+                final_artist = f_artist
+                if not final_title or title_was_junk:
+                    final_title = f_title
             elif not final_title and clean_stem:
-                # Дефиса нет — всё имя файла идёт в Title
                 final_title = clean_stem
 
     if not final_title and clean_stem:
         # Title пустой — берём из имени файла (с возможным делением)
-        f_artist, f_title = parse_artist_title(clean_stem)
+        f_artist, f_title = parse_artist_title(stem, filename=True)
         if f_artist and f_title:
             if not final_artist:
                 final_artist = f_artist
