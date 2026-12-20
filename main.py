@@ -176,7 +176,7 @@ def parse_artist_title(text: str, filename: bool = False):
         # Узнаваемое написание трека «Moment» исполнителя Vierre Cloud,
         # часто загружаемое как «moment vierre cloud (sped up)».
         cleaned = clean_text(value)
-        if re.match(r"^moment\s+vierre\s+cloud(?:\s+\d+)?$", cleaned, re.IGNORECASE):
+        if re.match(r"^moment\s+vierre\s+cloud(?:\b.*)?$", cleaned, re.IGNORECASE):
             return "Vierre Cloud", "Moment"
     parts = RE_SPLIT.split(value, maxsplit=1)
     if len(parts) == 2:
@@ -256,6 +256,15 @@ def clean_mp3(path: str) -> bool:
     final_artist = clean_artist
     final_title = clean_title
 
+    # Исправляем испорченное Title вида «artist.mp3-Название» даже если
+    # исполнитель уже заполнен: иначе старое значение не попадало в fallback.
+    if re.search(r"\.mp3\s*[-–—]", final_title, re.IGNORECASE):
+        embedded_artist, embedded_title = parse_artist_title(final_title)
+        if embedded_artist and embedded_title:
+            if not final_artist or artist_was_junk:
+                final_artist = embedded_artist
+            final_title = embedded_title
+
     if not final_artist or artist_was_junk:
         # Сначала пробуем теги Title, затем имя файла. При восстановлении
         # артиста из имени файла сохраняем существующее корректное название.
@@ -288,6 +297,19 @@ def clean_mp3(path: str) -> bool:
         cand_artist, cand_title = parse_artist_title(final_title)
         if cand_artist and cand_title:
             final_artist, final_title = cand_artist, cand_title
+
+    # Если поле Album является точной копией названия трека, это обычно
+    # ошибочная запись загрузчика; убираем только такой очевидный дубль.
+    album = clean_text(_get_first_text(tags, TALB))
+    title_keys = {clean_text(final_title).casefold()} if final_title else set()
+    if re.search(r"\.mp3\s*[-–—]", orig_title, re.IGNORECASE):
+        _embedded_artist, embedded_title = parse_artist_title(orig_title)
+        if embedded_title:
+            title_keys.add(clean_text(embedded_title).casefold())
+    if album and album.casefold() in title_keys:
+        if "TALB" in tags:
+            del tags["TALB"]
+            changed = True
 
     # --- Применяем Artist/Title ---
     if final_artist != orig_artist.strip():
