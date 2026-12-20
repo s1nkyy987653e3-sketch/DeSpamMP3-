@@ -1,2 +1,4 @@
 mutagen>=1.47,<2
 pyinstaller>=6.0,<7
+pystray>=0.19,<1
+Pillow>=10,<13

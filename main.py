@@ -16,9 +16,11 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
+from PIL import Image, ImageDraw
 from mutagen.id3 import ID3, TPE1, TIT2, TALB, TPE2, TCOM, TCON, COMM, TDRC, TENC, TOPE, TCOP, TPE3, TPE4
 
 # ---------------------------------------------------------------------------
@@ -363,16 +365,26 @@ def is_file_locked(path: str) -> bool:
         return True
 
 
+STOP_EVENT = threading.Event()
+RESCAN_EVENT = threading.Event()
+
+
 def watch_loop():
     log.info("MusicTagCleaner запущен. Папка: %s", WATCH_DIR)
     seen = {}       # path -> (mtime, size, first_seen_time)
     processed = {}  # path -> (mtime, size) последнего обработанного состояния
 
-    while True:
+    while not STOP_EVENT.is_set():
         try:
+            if RESCAN_EVENT.is_set():
+                # Повторное сканирование принудительно проверяет все MP3 заново.
+                RESCAN_EVENT.clear()
+                seen.clear()
+                processed.clear()
+                log.info("Запрошено полное сканирование папки: %s", WATCH_DIR)
+
             if not ensure_watch_dir():
-                # Диск недоступен — ждём дольше и повторяем
-                time.sleep(10)
+                STOP_EVENT.wait(10)
                 continue
 
             try:
@@ -382,39 +394,36 @@ def watch_loop():
                 files = []
 
             for path in files:
+                if STOP_EVENT.is_set():
+                    break
                 try:
                     st = os.stat(path)
                 except OSError:
                     continue
                 sig = (st.st_mtime, st.st_size)
 
-                # Уже обработали это состояние файла — пропускаем
                 if processed.get(path) == sig:
                     continue
 
-                # Файл только появился или изменился — запоминаем и ждём стабилизации
                 prev = seen.get(path)
                 now = time.time()
                 if prev is None or prev[0] != sig[0] or prev[1] != sig[1]:
                     seen[path] = (sig[0], sig[1], now)
                     continue
 
-                # Ждём, пока файл перестанет меняться (2–3 сек)
                 if now - prev[2] < STABLE_SECONDS:
                     continue
 
-                # Файл стабилен — проверяем, что он не занят загрузчиком
                 if is_file_locked(path):
-                    # Сбрасываем таймер, подождём следующий цикл
                     seen[path] = (sig[0], sig[1], now)
                     continue
 
-                # Обрабатываем
                 try:
-                    clean_mp3(path)
+                    changed = clean_mp3(path)
+                    if changed:
+                        log.info("Обработка завершена: %s", path)
                 except Exception as e:
                     log.warning("Ошибка обработки %s: %s", path, e)
-                # Запоминаем состояние как обработанное (даже если не было изменений)
                 try:
                     st2 = os.stat(path)
                     processed[path] = (st2.st_mtime, st2.st_size)
@@ -422,9 +431,6 @@ def watch_loop():
                     pass
                 seen.pop(path, None)
 
-            # Чистим словари от удалённых файлов (чтобы не росли бесконечно)
-            # (дешёвая проверка: если файла нет — удаляем из словарей)
-            # Делаем это не каждый цикл, а редко — просто по размеру
             if len(seen) > 5000 or len(processed) > 5000:
                 seen = {k: v for k, v in seen.items() if os.path.exists(k)}
                 processed = {k: v for k, v in processed.items() if os.path.exists(k)}
@@ -432,19 +438,60 @@ def watch_loop():
         except Exception as e:
             log.error("Ошибка в цикле наблюдения: %s", e)
 
-        time.sleep(POLL_INTERVAL)
+        STOP_EVENT.wait(POLL_INTERVAL)
+
+
+def create_tray_image():
+    """Рисует простую иконку в памяти — отдельный файл не нужен."""
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((5, 5, 59, 59), radius=12, fill=(38, 116, 190, 255))
+    # Белая музыкальная нота
+    draw.ellipse((17, 39, 30, 51), fill=(255, 255, 255, 255))
+    draw.ellipse((37, 34, 50, 46), fill=(255, 255, 255, 255))
+    draw.rectangle((27, 15, 31, 44), fill=(255, 255, 255, 255))
+    draw.rectangle((47, 11, 51, 39), fill=(255, 255, 255, 255))
+    draw.polygon([(29, 15), (51, 11), (51, 17), (29, 21)], fill=(255, 255, 255, 255))
+    return image
+
+
+def request_rescan(icon, item):
+    RESCAN_EVENT.set()
+    log.info("Пользователь запросил повторное сканирование")
+
+
+def exit_application(icon, item):
+    log.info("Завершение программы из меню трея")
+    STOP_EVENT.set()
+    icon.stop()
 
 
 def main():
-    # Защита от запуска без mutagen (на всякий случай)
-    try:
-        import mutagen  # noqa: F401
-    except ImportError:
-        # Без консоли некуда вывести ошибку — просто выходим
-        return
+    # Pystray выбирает платформенный backend при импорте; импортируем здесь,
+    # чтобы модуль можно было проверять в средах без рабочего стола.
+    import pystray
 
     ensure_watch_dir()
-    watch_loop()
+    # Сканирование при запуске: watcher начинает с пустого списка processed,
+    # поэтому проверит каждый существующий MP3 после паузы стабилизации.
+    worker = threading.Thread(target=watch_loop, name="MusicTagCleanerWatcher", daemon=True)
+    worker.start()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Сканировать папку с музыкой", request_rescan),
+        pystray.MenuItem("Выход", exit_application),
+    )
+    icon = pystray.Icon(
+        "MusicTagCleaner",
+        create_tray_image(),
+        "MusicTagCleaner — D:\\музыка",
+        menu,
+    )
+    try:
+        icon.run()
+    finally:
+        STOP_EVENT.set()
+        worker.join(timeout=5)
 
 
 if __name__ == "__main__":
