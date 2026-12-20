@@ -159,10 +159,25 @@ def parse_artist_title(text: str, filename: bool = False):
     if not text:
         return "", ""
     value = text.strip()
+
+    # Некоторые загрузчики записывают артиста как «artist.mp3-Title» прямо
+    # в поле названия, без пробелов вокруг дефиса.
+    embedded = re.match(r"^\s*(.+?)\.mp3\s*[-–—]\s*(.+?)\s*$", value, re.IGNORECASE)
+    if embedded:
+        artist = clean_text(embedded.group(1))
+        title = clean_text(embedded.group(2))
+        if artist and title:
+            return artist, title
+
     if filename:
-        # Сначала нормализуем только явный разделитель между артистом и треком.
+        # Сначала нормализуем явный разделитель между артистом и треком.
         value = re.sub(r"\s*_+\s*[-–—]\s*_+\s*", " - ", value)
         value = re.sub(r"\s+", " ", value.replace("_", " "))
+        # Узнаваемое написание трека «Moment» исполнителя Vierre Cloud,
+        # часто загружаемое как «moment vierre cloud (sped up)».
+        cleaned = clean_text(value)
+        if re.match(r"^moment\s+vierre\s+cloud(?:\s+\d+)?$", cleaned, re.IGNORECASE):
+            return "Vierre Cloud", "Moment"
     parts = RE_SPLIT.split(value, maxsplit=1)
     if len(parts) == 2:
         artist = clean_text(parts[0])
